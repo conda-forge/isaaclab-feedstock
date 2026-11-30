@@ -7,21 +7,17 @@ so ``pip check`` would fail on pins the recipe deliberately relaxes.
 This script rewrites the metadata from the dependency set that upstream's ``tools/wheel_builder/gen_pyproject.py``
 writes into the staged ``pyproject.toml``.
 
-The ``base`` subcommand replaces the installed ``isaaclab`` requirements with the core ones by name,
-without the closed-source ones.
+Requirements are recorded by name and environment marker, without versions.
+conda-forge usually serves builds newer than the ones upstream pins.
 
-The ``extras`` subcommand handles the optional-dependency metapackages. Since
-``pip check`` ignores ``; extra == "..."`` markers, it writes for each extra a
-synthetic ``isaaclab-extra-<name>`` dist-info whose ``Requires-Dist`` lists that
-extra's dependencies. The prefix keeps the name distinct from a real member such
-as ``isaaclab_mimic``.
+The ``base`` subcommand replaces the installed ``isaaclab`` requirements with the core ones, without the closed-source ones.
+It also advertises the packaged extras: it writes ``Provides-Extra`` and, for each extra, its requirements with an ``extra == "<name>"`` marker.
+So ``pip install isaaclab[<name>]`` resolves the real packages, as on PyPI.
 
-Requirements are recorded by name only, without versions, because conda-forge
-usually serves builds newer than the ones upstream pins.
-
-The command also fails if the upstream root pyproject extras differ from
-PACKAGED_EXTRAS plus SKIPPED_EXTRAS, or if a packaged extra is missing from
-gen_deps.toml.
+The ``extras`` subcommand handles the optional-dependency metapackages.
+``pip check`` ignores ``; extra == "..."`` markers, so it writes for each extra a synthetic ``isaaclab-extra-<name>`` dist-info whose ``Requires-Dist`` lists that extra's dependencies.
+The prefix keeps the name distinct from a real member such as ``isaaclab_mimic``.
+The command also fails if the upstream root pyproject extras differ from PACKAGED_EXTRAS plus SKIPPED_EXTRAS, or if a packaged extra is missing from gen_deps.toml.
 """
 
 from __future__ import annotations
@@ -56,7 +52,7 @@ KEEP_GIT = {
 
 USAGE = (
     "usage:\n"
-    "    gen_extra_metadata.py base <gen_deps.toml> <site-packages>\n"
+    "    gen_extra_metadata.py base <gen_deps.toml> <root_pyproject.toml> <site-packages>\n"
     "    gen_extra_metadata.py extras <gen_deps.toml> <root_pyproject.toml>"
     " <site-packages> <version>"
 )
@@ -100,6 +96,13 @@ def dist_name(requirement: str) -> str:
     return name.strip().lower().replace("_", "-")
 
 
+def strip_version(requirement: str) -> str:
+    """The requirement reduced to its name plus its environment marker, if any."""
+    _, _, marker = requirement.partition(";")
+    name = dist_name(requirement)
+    return f"{name} ; {marker.strip()}" if marker.strip() else name
+
+
 def load_deps(path: str, group: str | None = None) -> list[str]:
     """Core dependencies, or one optional-dependencies group, from a pyproject."""
     with open(path, "rb") as handle:
@@ -109,8 +112,28 @@ def load_deps(path: str, group: str | None = None) -> list[str]:
     return project.get("optional-dependencies", {}).get(group, [])
 
 
-def cmd_base(gen_deps_path: str, site_packages: str) -> None:
-    names = sorted({dist_name(d) for d in load_deps(gen_deps_path)} - MISSING)
+def extra_requirements(gen_deps_path: str, root_pyproject_path: str, extra: str) -> list[str]:
+    """The unversioned requirements of one packaged extra that conda-forge can provide."""
+    requirements = {strip_version(d) for d in load_deps(gen_deps_path, extra)}
+    # Re-add the conda-available Git deps gen_pyproject.py stripped.
+    requirements |= {strip_version(d) for d in load_deps(root_pyproject_path, extra) if dist_name(d) in KEEP_GIT}
+    return sorted(r for r in requirements if dist_name(r) not in MISSING)
+
+
+def with_extra(requirement: str, extra: str) -> str:
+    """The requirement restricted to one extra, keeping its own marker."""
+    name, _, marker = requirement.partition(" ; ")
+    condition = f"({marker}) and extra == '{extra}'" if marker else f"extra == '{extra}'"
+    return f"{name} ; {condition}"
+
+
+def cmd_base(gen_deps_path: str, root_pyproject_path: str, site_packages: str) -> None:
+    requirements = sorted({strip_version(d) for d in load_deps(gen_deps_path) if dist_name(d) not in MISSING})
+    optional = [
+        with_extra(requirement, extra)
+        for extra in PACKAGED_EXTRAS
+        for requirement in extra_requirements(gen_deps_path, root_pyproject_path, extra)
+    ]
 
     core = glob.glob(os.path.join(site_packages, "isaaclab-*.dist-info", "METADATA"))[0]
     lines = [
@@ -119,9 +142,16 @@ def cmd_base(gen_deps_path: str, site_packages: str) -> None:
         if not line.startswith(("Requires-Dist:", "Provides-Extra:"))
     ]
     i = lines.index("") if "" in lines else len(lines)
-    lines[i:i] = [f"Requires-Dist: {name}" for name in names]
+    lines[i:i] = (
+        [f"Provides-Extra: {extra}" for extra in PACKAGED_EXTRAS]
+        + [f"Requires-Dist: {requirement}" for requirement in requirements]
+        + [f"Requires-Dist: {requirement}" for requirement in optional]
+    )
     open(core, "w", encoding="utf-8").write("\n".join(lines) + "\n")
-    print(f"isaaclab: injected {len(names)} Requires-Dist")
+    print(
+        f"isaaclab: injected {len(requirements)} Requires-Dist, {len(optional)} optional Requires-Dist"
+        f" and {len(PACKAGED_EXTRAS)} Provides-Extra"
+    )
 
 
 def check_extras(root_pyproject_path: str) -> None:
@@ -145,26 +175,23 @@ def cmd_extras(gen_deps_path: str, root_pyproject_path: str, site_packages: str,
         raise SystemExit(f"gen_pyproject.py dropped the packaged extras {sorted(missing)} from {gen_deps_path}.")
 
     for extra in PACKAGED_EXTRAS:
-        names = {dist_name(d) for d in load_deps(gen_deps_path, extra)}
-        # Re-add the conda-available Git deps gen_pyproject.py stripped.
-        names |= {name for d in load_deps(root_pyproject_path, extra) if (name := dist_name(d)) in KEEP_GIT}
-        names = sorted(names - MISSING)
+        requirements = extra_requirements(gen_deps_path, root_pyproject_path, extra)
 
         dist = f"isaaclab-extra-{extra}"
         dist_info = os.path.join(site_packages, f"{dist.replace('-', '_')}-{version}.dist-info")
         os.makedirs(dist_info, exist_ok=True)
         metadata = ["Metadata-Version: 2.1", f"Name: {dist}", f"Version: {version}"]
-        metadata += [f"Requires-Dist: {name}" for name in names]
+        metadata += [f"Requires-Dist: {requirement}" for requirement in requirements]
         open(os.path.join(dist_info, "METADATA"), "w", encoding="utf-8").write("\n".join(metadata) + "\n")
         # An empty RECORD is enough for pip to treat the directory as installed.
         open(os.path.join(dist_info, "RECORD"), "w", encoding="utf-8").write("")
-        print(f"{dist}: wrote {len(names)} Requires-Dist ({', '.join(names) or 'none'})")
+        print(f"{dist}: wrote {len(requirements)} Requires-Dist ({', '.join(requirements) or 'none'})")
 
 
 def main() -> int:
     args = sys.argv[1:]
-    if len(args) == 3 and args[0] == "base":
-        cmd_base(args[1], args[2])
+    if len(args) == 4 and args[0] == "base":
+        cmd_base(args[1], args[2], args[3])
     elif len(args) == 5 and args[0] == "extras":
         cmd_extras(args[1], args[2], args[3], args[4])
     else:

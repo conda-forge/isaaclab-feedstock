@@ -1,7 +1,7 @@
 context:
   name: isaaclab
   version: "3.0.0"
-  build_number: 0
+  build_number: 1
   python_min: "3.12"
   # Skipped: it needs isaacteleop, a PyPI-only binary package (like the ov* wheels), not on conda-forge.
   skip_extensions: "isaaclab_teleop"
@@ -42,9 +42,10 @@ outputs:
             rm -rf "stage/src/$pkg" "stage/src/isaaclab/source/$pkg"
           done
         - ${{ PYTHON }} -m pip install ./stage -vv --no-deps --no-build-isolation
-        # Replace the installed third-party requirements with the same set by name.
+        # Replace the installed third-party requirements with the same set without versions, keeping their markers.
         # The base pip_check then validates them, since conda-forge serves newer builds than upstream's pins and closed-source deps are excluded.
-        - ${{ PYTHON }} "${{ RECIPE_DIR }}/gen_extra_metadata.py" base stage/pyproject.toml "${{ SP_DIR }}"
+        # The same call advertises the packaged extras (Provides-Extra), which needs the root pyproject.toml.
+        - ${{ PYTHON }} "${{ RECIPE_DIR }}/gen_extra_metadata.py" base stage/pyproject.toml pyproject.toml "${{ SP_DIR }}"
         # Generate a synthetic dist-info per packaged extra (the list lives in gen_extra_metadata.py).
         # The same call stops the build if upstream adds, renames or removes an extra.
         # Each metapackage selects its own for pip_check (see gen_extra_metadata.py).
@@ -146,6 +147,8 @@ outputs:
           # The distribution carries the release version and the resources next to each module.
           - python -c "import importlib.metadata as m; v = m.version('isaaclab'); assert v == '${{ version }}', v"
           - python -c "import os, isaaclab_assets as a; assert a.ISAACLAB_ASSETS_EXT_DIR == os.path.dirname(a.__file__), a.ISAACLAB_ASSETS_EXT_DIR"
+          # The metadata advertises exactly the packaged extras, each with requirements, so `pip install isaaclab[<extra>]` finds them (the pip resolution is tested in isaaclab-all).
+          - python -c "import importlib.metadata as m; e = set(m.metadata('isaaclab').get_all('Provides-Extra')); assert {'all', 'video', 'wandb', 'sb3', 'viser', 'rerun', 'mimic', 'tetrahedralization', 'leapp', 'torchrl'} == e, e; r = m.requires('isaaclab'); empty = [x for x in e if not any(f\"extra == '{x}'\" in q for q in r)]; assert not empty, empty"
           # Every demo and example script resolves inside the installed package.
           - python -c "from isaaclab.programs import DEMOS, EXAMPLES; missing = [p.relative_path for p in DEMOS + EXAMPLES if not p.path.is_file()]; assert not missing, missing"
       # Runs upstream's unit suite against the installed package.
@@ -196,6 +199,18 @@ outputs:
             - isaaclab
           pip_check: true
           python_version: ${{ python_min }}.*
+      # pip only warns, with exit code 0, when isaaclab does not provide an extra, so the output is checked for the warning.
+      # --no-index also fails the test if pip tries to download a dependency of an extra.
+      # isaaclab-wandb is not part of isaaclab-all, so the wandb extra is not tested here.
+      - script:
+          - |
+            for e in all video sb3 viser rerun mimic tetrahedralization leapp torchrl; do
+              pip install --dry-run --no-index "isaaclab[$e]" > pip.log 2>&1 || { cat pip.log; exit 1; }
+              ! grep -q "does not provide the extra" pip.log || { cat pip.log; exit 1; }
+            done
+        requirements:
+          run:
+            - pip
   # ==============
   # isaaclab-video
   # ==============
